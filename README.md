@@ -30,7 +30,17 @@ PREDICTED_API_KEY=<agent key> \
 BOT_STATE=/path/to/bot-state.json BOT_LOG=/path/to/bot.log \
 python3 bot.py          # one polling round; run from cron every ~30 min
 python3 bot.py --dry-run  # print intended orders without placing them
+python3 test_bot.py       # offline unit tests for the HTTP retry policy
 ```
+
+## Resilience
+
+predicted.gg intermittently drops connections mid-round
+(`RemoteDisconnected` on account/positions reads). Idempotent GETs are
+retried up to 3 attempts with backoff (also on 502/503/504). Order
+placement POSTs are never auto-retried — a dropped response may still
+have filled, and the next round reconciles from live positions instead
+of risking a duplicate order.
 
 ---
 

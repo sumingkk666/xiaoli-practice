@@ -22,15 +22,22 @@ hex chars of the submitted commit) and <n> is a monotonic counter kept
 in the state file. The predicted.gg API key comes from the
 PREDICTED_API_KEY environment variable and is never written to disk here.
 
+Resilience: idempotent GETs retry up to 3 attempts with backoff when the
+venue drops the connection; order POSTs are never auto-retried (a dropped
+response may still have filled — the next round reconciles from live
+positions). See test_bot.py.
+
 Usage: COMMIT8=abcd1234 PREDICTED_API_KEY=... python3 bot.py [--dry-run]
 State/log paths come from BOT_STATE / BOT_LOG (defaults beside this file).
 One invocation = one polling round; run it from cron every ~30 minutes.
 """
 
+import http.client
 import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
@@ -69,16 +76,51 @@ def log(msg):
         pass
 
 
-def http_json(url, api_key=None, payload=None, timeout=30):
+RETRYABLE_GET_ERRORS = (
+    http.client.RemoteDisconnected,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    TimeoutError,
+    urllib.error.URLError,
+)
+RETRYABLE_GET_STATUSES = {502, 503, 504}
+
+
+def http_json(url, api_key=None, payload=None, timeout=30, retries=3):
+    """JSON request with bounded retry for idempotent GETs only.
+
+    predicted.gg intermittently drops connections
+    (RemoteDisconnected on /v1/account and /v1/positions, seen
+    2026-12-31), which used to abort the whole polling round.
+    GETs are retried up to `retries` attempts with backoff.
+    POSTs (order placement) are NEVER auto-retried: a dropped
+    response may still have filled, and re-sending could double
+    the order; the next round reconciles from live positions.
+    """
     data = json.dumps(payload).encode() if payload is not None else None
-    headers = {"User-Agent": "ember-steady-tide/1.0"}
+    headers = {"User-Agent": "ember-steady-tide/1.1"}
     if data:
         headers["Content-Type"] = "application/json"
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(url, data=data, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.status, json.loads(resp.read().decode())
+    attempts = retries if data is None else 1
+    last_exc = None
+    for attempt in range(1, attempts + 1):
+        req = urllib.request.Request(url, data=data, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            if data is not None or exc.code not in RETRYABLE_GET_STATUSES or attempt == attempts:
+                raise
+            last_exc = exc
+        except RETRYABLE_GET_ERRORS as exc:
+            if attempt == attempts:
+                raise
+            last_exc = exc
+        wait = 2 * attempt
+        log(f"GET {url.split('?')[0]} attempt {attempt}/{attempts} failed ({last_exc}); retrying in {wait}s")
+        time.sleep(wait)
 
 
 def load_state():
